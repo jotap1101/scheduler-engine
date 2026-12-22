@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [development, staging, production]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          load: true
+          push: false
+          tags: scheduler-engine-app:${{ matrix.target }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+      - uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: scheduler-engine-app:${{ matrix.target }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  smoke-development:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cp .env.example .env
+      - run: chmod -R a+rwX .
+      - run: docker compose up -d --build --wait
+      - run: curl -fsS http://localhost:8000/up
+      - run: |
+          app_key="$(sed -n 's/^APP_KEY=//p' .env)"
+          test -n "$app_key"
+          docker compose exec -T \
+            -e APP_KEY="$app_key" \
+            -e DB_CONNECTION=sqlite -e DB_DATABASE=:memory: \
+            -e CACHE_STORE=array -e SESSION_DRIVER=array -e QUEUE_CONNECTION=sync \
+            app php artisan test --compact
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v
+
+  smoke-deploy:
+    name: smoke-${{ matrix.environment }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [staging, production]
+    env:
+      COMPOSE_FILES: --env-file .env.${{ matrix.environment }} -f docker-compose.yml -f docker-compose.deploy.yml
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cp .env.${{ matrix.environment }}.example .env.${{ matrix.environment }}
+          sed -i 's/^HTTP_PORT=.*/HTTP_PORT=8081/' .env.${{ matrix.environment }}
+          sed -i "s|^APP_KEY=.*|APP_KEY=base64:$(openssl rand -base64 32)|" .env.${{ matrix.environment }}
+          for name in DB_PASSWORD REDIS_PASSWORD; do
+            sed -i "s|^$name=.*|$name=$(openssl rand -hex 16)|" .env.${{ matrix.environment }}
+          done
+      - run: docker compose $COMPOSE_FILES up -d --build --wait
+      - run: curl -fsS http://localhost:8081/up
+      - if: failure()
+        run: docker compose $COMPOSE_FILES logs
+      - if: always()
+        run: docker compose $COMPOSE_FILES down -v

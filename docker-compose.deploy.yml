@@ -1,0 +1,30 @@
+services:
+  app:
+    container_name: !reset null
+    build:
+      target: ${BUILD_TARGET}
+    env_file: !override
+      - ${ENV_FILE}
+    volumes: !reset []
+
+  nginx:
+    container_name: !reset null
+    ports: !override
+      - "${HTTP_PORT}:80"
+
+  postgres:
+    container_name: !reset null
+
+  redis:
+    container_name: !reset null
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    command:
+      - sh
+      - -c
+      - exec redis-server --requirepass "$$REDIS_PASSWORD"
+    healthcheck: !override
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
